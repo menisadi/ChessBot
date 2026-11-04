@@ -1,4 +1,4 @@
-# TODO
+# ChessBot - TODO
 
 - [x] PGN print
 - [x] Show board (graphic presentation)
