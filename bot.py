@@ -1,31 +1,27 @@
-import telebot
-from telebot import types
+import io
 import os
 import random
-import stat
-import io
-import pickle
+import tempfile
 from datetime import date
-from fenToImage import fenToImage, loadPiecesFolder
-
-from dotenv import load_dotenv
-
-# taken from https://github.com/dn1z/pgn2gif
-import pgn2gif.pgn2gif
 
 # from io import BytesIO
-
 # Import the chess library
 import chess
 import chess.engine
 import chess.pgn
-import chess.svg
 import chess.polyglot
+import chess.svg
+import telebot
+from dotenv import load_dotenv
+from telebot import types
 
+# taken from https://github.com/dn1z/pgn2gif
+import pgn2gif.pgn2gif
 from Engines.andoma.movegeneration import next_move as andoma_gen
 from Engines.sunfish import sunfish_uci
 from Engines.sunfish.tools import uci
-
+from fenToImage import fenToImage, loadPiecesFolder
+from storage import Game, make_store
 
 # Token is stored locally for security reasons
 # Read the entire contents of the file as a string
@@ -40,10 +36,13 @@ project_folder = os.path.expanduser(".")  # adjust as appropriate
 load_dotenv(os.path.join(project_folder, ".env"))
 TOKEN = os.getenv("BOT_TOKEN")
 
-bot = telebot.TeleBot(TOKEN)
+# threaded=False: handlers must finish before a webhook request returns
+bot = telebot.TeleBot(TOKEN, threaded=False)
 
-# Create a dictionary to store the chess game of each user
-games = {}
+# Each chat's game is loaded from and saved to persistent storage
+store = make_store()
+
+NO_GAME_TEXT = "No game yet. Send /start to begin."
 
 color_keyboard = types.InlineKeyboardMarkup()
 white_button = types.InlineKeyboardButton("White", callback_data="color_white")
@@ -84,6 +83,14 @@ engine_keyboard.add(
 # engine.configure({"Skill Level": diff})
 
 
+def load_game_or_prompt(cid: int) -> Game | None:
+    """Return the chat's game, or tell the user to /start and return None."""
+    game = store.load(cid)
+    if game is None:
+        bot.send_message(cid, NO_GAME_TEXT)
+    return game
+
+
 # Define a handler for the /help command
 @bot.message_handler(commands=["help"])
 def show_help(message):
@@ -105,7 +112,7 @@ def show_help(message):
 
     # Create a list of all the available commands in the format "command - description"
     help_text = [
-        "{} - {}".format(command, description)
+        f"{command} - {description}"
         for command, description in commands.items()
     ]
 
@@ -142,27 +149,16 @@ def start_game(message):
     cid = message.chat.id
     # bot.send_message(message.chat.id, board.fen())
     bot.send_message(message.chat.id, "Hi! Lets begin")
-    if cid not in games:
-        games[cid] = dict()
-        games[cid]["Board"] = chess.Board()
-        games[cid]["Engine"] = "random"
-        games[cid]["Count"] = 0
-        games[cid]["PGN"] = ""
-        games[cid]["No. Games"] = 0
-        games[cid]["Color"] = chess.WHITE
-        games[cid]["Turn"] = chess.WHITE
+    game = store.load(cid) or Game()
 
-    games[cid]["Board"].set_fen(chess.STARTING_FEN)
-    games[cid]["Count"] = 0
-    games[cid]["PGN"] = ""
-    games[cid]["Ended"] = False
-    games[cid]["Turn"] = chess.WHITE
+    game.board = chess.Board()
+    game.count = 0
+    game.pgn = ""
+    game.ended = False
+    game.turn = chess.WHITE
 
-    games[cid]["No. Games"] += 1
-    with open("users.pickle", "wb") as f:
-        # Serialize the users dictionary and write it to the file
-        games_counter = {user: v["No. Games"] for user, v in games.items()}
-        pickle.dump(games_counter, f, protocol=pickle.HIGHEST_PROTOCOL)
+    game.n_games += 1
+    store.save(cid, game)
 
     bot.send_message(
         message.chat.id, "Please select engine:", reply_markup=engine_keyboard
@@ -171,40 +167,50 @@ def start_game(message):
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith("color"))
 def handle_color_callback(call):
+    cid = call.message.chat.id
+    game = load_game_or_prompt(cid)
+    if game is None:
+        return
     chosen_color = call.data.split("_")[-1]
     chosen_color_bool = string_color_to_bool_color(chosen_color)
-    games[call.message.chat.id]["Color"] = chosen_color_bool
+    game.color = chosen_color_bool
     if chosen_color_bool == chess.WHITE:
-        bot.send_message(call.message.chat.id, "You will be playing white")
+        bot.send_message(cid, "You will be playing white")
     else:
-        bot.send_message(call.message.chat.id, "You will be playing black")
-        bot_makes_a_move(call.message.chat.id)
+        bot.send_message(cid, "You will be playing black")
+        bot_makes_a_move(cid, game)
+    store.save(cid, game)
 
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith("engine"))
 def handle_engine_callback(call):
+    cid = call.message.chat.id
+    game = load_game_or_prompt(cid)
+    if game is None:
+        return
     chosen_engine = call.data.split("_")[-1]
     # TODO: do we need this? Maybe convert to a proper log
     print(chosen_engine)
-    games[call.message.chat.id]["Engine"] = chosen_engine
+    game.engine = chosen_engine
+    store.save(cid, game)
     bot.send_message(
-        call.message.chat.id,
+        cid,
         f"You will be playing against the {chosen_engine} Bot",
     )
 
     bot.send_message(
-        call.message.chat.id,
+        cid,
         "Please select your color:",
         reply_markup=color_keyboard,
     )
 
 
-def bot_makes_a_move(cid):
-    move = random.choice(list(games[cid]["Board"].legal_moves))
-    if games[cid]["Engine"] == "andoma":
-        move = andoma_gen(depth=4, board=games[cid]["Board"], debug=False)
-    elif games[cid]["Engine"] == "sunfish":
-        position = uci.from_fen(*games[cid]["Board"].fen().split())
+def bot_makes_a_move(cid: int, game: Game) -> None:
+    move = random.choice(list(game.board.legal_moves))
+    if game.engine == "andoma":
+        move = andoma_gen(depth=4, board=game.board, debug=False)
+    elif game.engine == "sunfish":
+        position = uci.from_fen(*game.board.fen().split())
         current_hist = (
             [position]
             if uci.get_color(position) == uci.WHITE
@@ -219,50 +225,42 @@ def bot_makes_a_move(cid):
     # TODO: maybe make this more flexible somehow
     coin = random.randint(0, 1)
     # no need to look for a book move after move 15
-    if games[cid]["Count"] < 15 and coin == 1:
+    if game.count < 15 and coin == 1:
         print("book move")
         with chess.polyglot.open_reader("book.bin") as reader:
             try:
-                move = reader.weighted_choice(games[cid]["Board"]).move
+                move = reader.weighted_choice(game.board).move
             except IndexError:
                 print("No book moves aveliable")
     print(f"{move = }")
 
-    move_san = games[cid]["Board"].san(move)
-    games[cid]["Board"].push(move)
-    if games[cid]["Turn"] == chess.WHITE:
-        games[cid]["Count"] = games[cid]["Count"] + 1
-        games[cid]["PGN"] = (
-            games[cid]["PGN"]
-            + "\n"
-            + str(games[cid]["Count"])
-            + ". "
-            + move_san
-        )
+    move_san = game.board.san(move)
+    game.board.push(move)
+    if game.turn == chess.WHITE:
+        game.count = game.count + 1
+        game.pgn = game.pgn + "\n" + str(game.count) + ". " + move_san
     else:
-        games[cid]["PGN"] = games[cid]["PGN"] + " " + move_san
+        game.pgn = game.pgn + " " + move_san
     bot.send_message(cid, str(move_san))
-    check_draw, draw_type = is_a_draw(games[cid]["Board"])
+    check_draw, draw_type = is_a_draw(game.board)
     if check_draw:
         bot.send_message(cid, f"Draw: {draw_type}")
-        games[cid]["PGN"] = (
-            games[cid]["PGN"] + " { The game is a draw. } 1/2-1/2"
-        )
-        games[cid]["Ended"] = True
+        game.pgn = game.pgn + " { The game is a draw. } 1/2-1/2"
+        game.ended = True
         return
-    if games[cid]["Board"].is_checkmate():
+    if game.board.is_checkmate():
         bot.send_message(cid, "Game Over - You lost")
-        result = "0-1"[:: (2 * games[cid]["Color"] - 1)]
-        games[cid]["PGN"] = (
-            games[cid]["PGN"]
+        result = "0-1"[:: (2 * game.color - 1)]
+        game.pgn = (
+            game.pgn
             + " { "
-            + bool_color_to_string(games[cid]["Color"])
+            + bool_color_to_string(game.color)
             + "  wins by checkmate. } "
             + result
         )
-        games[cid]["Ended"] = True
+        game.ended = True
         return
-    games[cid]["Turn"] = not games[cid]["Turn"]
+    game.turn = not game.turn
 
 
 def string_color_to_bool_color(color_s):
@@ -296,46 +294,55 @@ def bool_color_to_string(color_b):
 @bot.message_handler(commands=["andoma"])
 def andoma(message):
     cid = message.chat.id
-    if cid not in games:
-        bot.send_message(cid, "No game yet. Send /start to begin.")
+    game = load_game_or_prompt(cid)
+    if game is None:
         return
-    games[cid]["Engine"] = "andoma"
+    game.engine = "andoma"
+    store.save(cid, game)
     bot.send_message(message.chat.id, "Andome activated")
 
 
 @bot.message_handler(commands=["sunfish"])
 def sunfish(message):
     cid = message.chat.id
-    if cid not in games:
-        bot.send_message(cid, "No game yet. Send /start to begin.")
+    game = load_game_or_prompt(cid)
+    if game is None:
         return
-    games[cid]["Engine"] = "sunfish"
+    game.engine = "sunfish"
+    store.save(cid, game)
     bot.send_message(message.chat.id, "Sunfish activated")
 
 
 @bot.message_handler(commands=["random"])
 def random_mode(message):
     cid = message.chat.id
-    if cid not in games:
-        bot.send_message(cid, "No game yet. Send /start to begin.")
+    game = load_game_or_prompt(cid)
+    if game is None:
         return
-    games[cid]["Engine"] = "random"
+    game.engine = "random"
+    store.save(cid, game)
     bot.send_message(message.chat.id, "Random move activated")
 
 
 @bot.message_handler(commands=["fen"])
 def fen(message):
     cid = message.chat.id
+    game = load_game_or_prompt(cid)
+    if game is None:
+        return
     # Send the board to the user
-    bot.send_message(message.chat.id, games[cid]["Board"].fen())
+    bot.send_message(message.chat.id, game.board.fen())
 
 
 @bot.message_handler(commands=["moves"])
 def legal_moves(message):
     # Send the list of legal moves
     cid = message.chat.id
-    moves_in_uci = list(games[cid]["Board"].legal_moves)
-    moves_in_san = [games[cid]["Board"].san(move) for move in moves_in_uci]
+    game = load_game_or_prompt(cid)
+    if game is None:
+        return
+    moves_in_uci = list(game.board.legal_moves)
+    moves_in_san = [game.board.san(move) for move in moves_in_uci]
     bot.send_message(message.chat.id, " ".join(moves_in_san))
 
 
@@ -362,18 +369,19 @@ def finalize_pgn(pgn_str, player_color, engine_name):
 @bot.message_handler(commands=["pgn"])
 def pgn(message):
     cid = message.chat.id
+    game = load_game_or_prompt(cid)
+    if game is None:
+        return
     # Send the pgn to the user
     bot.send_message(
         message.chat.id,
-        finalize_pgn(
-            games[cid]["PGN"], games[cid]["Color"], games[cid]["Engine"]
-        ),
+        finalize_pgn(game.pgn, game.color, game.engine),
     )
 
 
-def is_ambigious(move, cid):
-    moves_in_uci = list(games[cid]["Board"].legal_moves)
-    moves_in_san = [games[cid]["Board"].san(move) for move in moves_in_uci]
+def is_ambigious(move: str, board: chess.Board) -> list[str]:
+    moves_in_uci = list(board.legal_moves)
+    moves_in_san = [board.san(move) for move in moves_in_uci]
     if len(move) == 2:
         possible_intended_moves = [
             m for m in moves_in_san if move.lower() == m
@@ -390,99 +398,77 @@ def make_move(message):
     # Parse the move from the message
     move = message.text  # [6:]
     cid = message.chat.id
-    if cid not in games:
-        bot.send_message(cid, "No game yet. Send /start to begin.")
+    game = load_game_or_prompt(cid)
+    if game is None:
         return
     # Make the move on the board
-    legal_move = False
-    while legal_move == False:
-        try:
-            if not games[cid]["Ended"]:
-                games[cid]["Board"].push_san(move)
-            else:  # If user played a move without first pushing /start
-                n_games = games[cid]["No. Games"]
-                games[cid] = dict()
-                games[cid]["Board"] = chess.Board()
-                games[cid]["Engine"] = "random"
-                games[cid]["Count"] = 0
-                games[cid]["PGN"] = ""
-                games[cid]["Board"].set_fen(chess.STARTING_FEN)
-                games[cid]["No. Games"] = n_games + 1
-                with open("users.pickle", "wb") as f:
-                    # Serialize the users dictionary and     write it to the file
-                    games_counter = {
-                        user: v["No. Games"] for user, v in games.items()
-                    }
-                    pickle.dump(
-                        games_counter, f, protocol=pickle.HIGHEST_PROTOCOL
-                    )
-                games[cid]["Board"].push_san(move)
-                games[cid]["Ended"] = False
-                games[cid]["Color"] = chess.WHITE
-                games[cid]["Turn"] = chess.WHITE
-            legal_move = True
-            # node = node.add_variation(chess.Move.from_uci(move))
-        except ValueError:
-            possible_moves = is_ambigious(move, cid)
-            if possible_moves == []:
-                bot.send_message(
-                    message.chat.id, f"{move} is not a legal move."
-                )
-            else:
-                bot.send_message(
-                    message.chat.id,
-                    f"{move} is not a legal move, did you mean: {' or '.join(possible_moves)}",
-                )
-            return
-
-    if games[cid]["Turn"] == chess.WHITE:
-        games[cid]["Count"] = games[cid]["Count"] + 1
-        games[cid]["PGN"] = (
-            games[cid]["PGN"] + "\n" + str(games[cid]["Count"]) + ". " + move
-        )
-    else:
-        games[cid]["PGN"] = games[cid]["PGN"] + " " + move
-
-    check_draw, draw_type = is_a_draw(games[cid]["Board"])
-    if check_draw:
-        bot.send_message(message.chat.id, f"Draw: {draw_type}")
-        games[cid]["PGN"] = (
-            games[cid]["PGN"] + " { The game is a draw. } 1/2-1/2"
-        )
-        games[cid]["Ended"] = True
+    try:
+        if not game.ended:
+            game.board.push_san(move)
+        else:  # If user played a move without first pushing /start
+            game = Game(n_games=game.n_games + 1)
+            game.board.push_san(move)
+    except ValueError:
+        possible_moves = is_ambigious(move, game.board)
+        if possible_moves == []:
+            bot.send_message(message.chat.id, f"{move} is not a legal move.")
+        else:
+            bot.send_message(
+                message.chat.id,
+                f"{move} is not a legal move, did you mean: {' or '.join(possible_moves)}",
+            )
         return
 
-    if games[cid]["Board"].is_checkmate():
+    if game.turn == chess.WHITE:
+        game.count = game.count + 1
+        game.pgn = game.pgn + "\n" + str(game.count) + ". " + move
+    else:
+        game.pgn = game.pgn + " " + move
+
+    check_draw, draw_type = is_a_draw(game.board)
+    if check_draw:
+        bot.send_message(message.chat.id, f"Draw: {draw_type}")
+        game.pgn = game.pgn + " { The game is a draw. } 1/2-1/2"
+        game.ended = True
+        store.save(cid, game)
+        return
+
+    if game.board.is_checkmate():
         bot.send_message(message.chat.id, "Game Over - You won!")
-        result = "1-0"[:: (2 * games[cid]["Color"] - 1)]
-        games[cid]["PGN"] = (
-            games[cid]["PGN"]
+        result = "1-0"[:: (2 * game.color - 1)]
+        game.pgn = (
+            game.pgn
             + " { "
-            + bool_color_to_string(games[cid]["Color"])
+            + bool_color_to_string(game.color)
             + " wins by checkmate. } "
             + result
         )
-        games[cid]["Ended"] = True
+        game.ended = True
+        store.save(cid, game)
         return
 
-    games[cid]["Turn"] = not games[cid]["Turn"]
-    bot_makes_a_move(cid)
+    game.turn = not game.turn
+    bot_makes_a_move(cid, game)
+    store.save(cid, game)
 
 
 @bot.message_handler(commands=["show"])
 def show_board(message):
     cid = message.chat.id
+    game = load_game_or_prompt(cid)
+    if game is None:
+        return
 
     # If the graphics is making problem use the following line as a temporary substitute
-    # bot.send_message(message.chat.id, games[cid]['Board'])
+    # bot.send_message(message.chat.id, game.board)
 
     board_image_PIL = fenToImage(
-        fen=games[cid]["Board"].fen(),
+        fen=game.board.fen(),
         darkColor="#D18B47",
         lightColor="#FFCE9E",
         squarelength=40,
         pieceSet=loadPiecesFolder("./staunty"),
-        flipped=not games[cid]["Color"],
+        flipped=not game.color,
     )
 
     # board_image_PIL.save()
@@ -492,40 +478,49 @@ def show_board(message):
 @bot.message_handler(commands=["resign"])
 def resign(message):
     cid = message.chat.id
+    game = load_game_or_prompt(cid)
+    if game is None:
+        return
     bot.send_message(message.chat.id, "Too bad")
-    result = "0-1"[:: (2 * games[cid]["Color"] - 1)]
-    games[cid]["PGN"] = (
-        games[cid]["PGN"]
+    result = "0-1"[:: (2 * game.color - 1)]
+    game.pgn = (
+        game.pgn
         + " { "
-        + bool_color_to_string(games[cid]["Color"])
+        + bool_color_to_string(game.color)
         + " resigns. } "
         + result
     )
-    games[cid]["Ended"] = True
+    game.ended = True
+    store.save(cid, game)
 
 
 @bot.message_handler(commands=["gif"])
 def gif(message):
     cid = message.chat.id
-    game_pgn_str = str(
-        finalize_pgn(
-            games[cid]["PGN"], games[cid]["Color"], games[cid]["Engine"]
+    game = load_game_or_prompt(cid)
+    if game is None:
+        return
+    game_pgn_str = str(finalize_pgn(game.pgn, game.color, game.engine))
+    # Write to a temp dir: the working directory is read-only on Lambda
+    with tempfile.TemporaryDirectory() as tmp:
+        pgn_path = os.path.join(tmp, "game.pgn")
+        gif_path = os.path.join(tmp, "game.gif")
+        with open(pgn_path, "w") as f:
+            f.write(game_pgn_str)
+        creator = pgn2gif.PgnToGifCreator(
+            reverse=not game.color,
+            duration=1,
+            ws_color="#B58962",
+            bs_color="#F1D9B5",
         )
-    )
-    with open("game.pgn", "w") as f:
-        f.write(game_pgn_str)
-    creator = pgn2gif.PgnToGifCreator(
-        reverse=not games[cid]["Color"],
-        duration=1,
-        ws_color="#B58962",
-        bs_color="#F1D9B5",
-    )
-    creator.create_gif("game.pgn", out_path="game.gif")
-    gif_data = telebot.types.InputFile("game.gif")
+        creator.create_gif(pgn_path, out_path=gif_path)
+        gif_data = telebot.types.InputFile(gif_path)
 
-    # Send the gif to the user
-    bot.send_animation(message.chat.id, gif_data, width=240, height=240)
+        # Send the gif to the user
+        bot.send_animation(message.chat.id, gif_data, width=240, height=240)
 
 
-# Start the bot
-bot.infinity_polling()
+if __name__ == "__main__":
+    # Local mode: poll Telegram instead of receiving webhooks
+    bot.remove_webhook()
+    bot.infinity_polling()

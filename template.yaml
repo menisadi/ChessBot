@@ -1,0 +1,52 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: Blind-chess Telegram bot (webhook on Lambda, state in DynamoDB)
+
+Parameters:
+  BotToken:
+    Type: String
+    NoEcho: true
+    Description: Telegram bot token from BotFather
+  WebhookSecret:
+    Type: String
+    NoEcho: true
+    AllowedPattern: "[A-Za-z0-9_-]{1,256}"
+    Description: Random string Telegram sends back in a header on every update
+
+Resources:
+  GamesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: chat_id
+          AttributeType: N
+      KeySchema:
+        - AttributeName: chat_id
+          KeyType: HASH
+
+  BotFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      PackageType: Image
+      Architectures: [arm64]
+      MemorySize: 1024
+      Timeout: 60
+      Environment:
+        Variables:
+          BOT_TOKEN: !Ref BotToken
+          WEBHOOK_SECRET: !Ref WebhookSecret
+          GAMES_TABLE: !Ref GamesTable
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref GamesTable
+      FunctionUrlConfig:
+        AuthType: NONE
+    Metadata:
+      Dockerfile: Dockerfile
+      DockerContext: .
+
+Outputs:
+  WebhookUrl:
+    Description: Pass this to set_webhook.py
+    Value: !GetAtt BotFunctionUrl.FunctionUrl

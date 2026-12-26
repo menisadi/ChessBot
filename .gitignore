@@ -15,3 +15,6 @@ __pycache__/
 .DS_Store
 .venv/
 users.pickle
+games.json
+.aws-sam/
+samconfig.toml

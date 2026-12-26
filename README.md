@@ -36,6 +36,30 @@ A chat bot that allows users to play chess via a messaging platform.
 4. Create a `.env` file containing your API token: `BOT_TOKEN=<your token>`
 5. Run the bot: `uv run bot.py`
 
+Locally, games are saved to `games.json`. Running locally removes any webhook, so if the bot is deployed, run `set_webhook.py` again afterwards (see below).
+
+## Deploying to AWS Lambda
+
+In the cloud, the bot runs only when Telegram sends it a message (a webhook), and games are saved in DynamoDB. At a few games a week this stays within the free tier.
+
+Requirements: the [AWS CLI](https://aws.amazon.com/cli/) with credentials configured, [AWS SAM CLI](https://docs.aws.amazon.com/serverless-application-model/latest/developerguide/install-sam-cli.html) (`brew install aws-sam-cli`) and Docker.
+
+1. Generate a webhook secret and add it to `.env` next to `BOT_TOKEN`:
+    ```
+    echo "WEBHOOK_SECRET=$(openssl rand -hex 32)" >> .env
+    ```
+2. Build and deploy (the first time, `--guided` asks for the stack name, region, `BotToken` and `WebhookSecret`, and saves the answers to `samconfig.toml`):
+    ```
+    sam build
+    sam deploy --guided --resolve-image-repos
+    ```
+3. Point Telegram at the `WebhookUrl` printed in the stack outputs:
+    ```
+    uv run set_webhook.py <WebhookUrl>
+    ```
+
+After a code change, run `sam build && sam deploy`. Logs are in CloudWatch: `sam logs --stack-name <stack> --tail`.
+
 ## Usage
 
 1. Start a conversation with the bot and use the following commands to play chess:

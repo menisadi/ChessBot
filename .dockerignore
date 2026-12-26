@@ -1,0 +1,11 @@
+.env
+.git
+.venv
+.aws-sam
+archive
+Graphics
+Tests
+**/__pycache__
+Engines/stockfish*
+users.pickle
+games.json
